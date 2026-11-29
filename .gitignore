@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+# Never commit captures, bills or credentials
+*.har
+*.pdf
+secrets.yaml
+.env

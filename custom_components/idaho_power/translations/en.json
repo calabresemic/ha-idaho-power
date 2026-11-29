@@ -1,0 +1,88 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Idaho Power",
+        "description": "Sign in with your Idaho Power My Account email and password.",
+        "data": {
+          "username": "Email",
+          "password": "Password"
+        }
+      },
+      "code": {
+        "title": "Authenticator code",
+        "description": "Enter the current 6-digit code from your authenticator app. Home Assistant will ask Idaho Power to remember this device, so you won't need a code on every sign-in.",
+        "data": {
+          "code": "Code"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Idaho Power again",
+        "description": "Idaho Power needs you to sign in again as {username}. Leave the password blank to keep the saved one; you'll be asked for an authenticator code next if needed.",
+        "data": {
+          "password": "New password (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Idaho Power rejected the email or password.",
+      "invalid_code": "Idaho Power rejected that code. Wait for the next code and try again.",
+      "cannot_connect": "Couldn't reach Idaho Power or the sign-in page changed. Check the log for details."
+    },
+    "abort": {
+      "already_configured": "This Idaho Power account is already set up.",
+      "reauth_successful": "Signed in again."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "bill_to_date": {
+        "name": "Bill to date"
+      },
+      "next_bill_low": {
+        "name": "Next bill estimate (low)"
+      },
+      "next_bill_high": {
+        "name": "Next bill estimate (high)"
+      },
+      "balance_due": {
+        "name": "Balance due"
+      },
+      "due_date": {
+        "name": "Due date"
+      },
+      "last_bill": {
+        "name": "Last bill"
+      },
+      "last_bill_date": {
+        "name": "Last bill date"
+      },
+      "last_year_bill": {
+        "name": "Same month last year"
+      },
+      "last_payment": {
+        "name": "Last payment"
+      },
+      "last_payment_date": {
+        "name": "Last payment date"
+      },
+      "service_start": {
+        "name": "Billing period start"
+      },
+      "service_end": {
+        "name": "Last meter read"
+      },
+      "next_read": {
+        "name": "Next meter read"
+      }
+    },
+    "binary_sensor": {
+      "past_due": {
+        "name": "Past due"
+      },
+      "autopay": {
+        "name": "AutoPay"
+      }
+    }
+  }
+}

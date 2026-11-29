@@ -1,0 +1,97 @@
+# Idaho Power Residential Schedule 01: tiered pricing package for Home Assistant
+#
+# INSTALL
+#   1. Copy this file to /config/packages/idaho_power_pricing.yaml
+#   2. In configuration.yaml (skip this if you already load packages):
+#        homeassistant:
+#          packages: !include_dir_named packages
+#   3. Developer tools -> YAML -> Check configuration, then restart.
+#   4. Energy dashboard -> grid consumption -> "Use an entity with current price"
+#      -> sensor.idaho_power_current_price
+#
+# It depends on entities you already have:
+#   select.idaho_power_meter                                   (set by your "Power Meter Handler" automation)
+#   sensor.emporia_vue3_idaho_power_meter_<season>_tier_<n>    (tier utility meters)
+#
+# Checked against 17 bills (06/2025 - 11/2026). All five bills on the current rates
+# (06/11/26 on) match to the penny.
+#
+# YEARLY UPDATE: Idaho Power changes rates on June 1. Edit only the `variables:` block,
+# then Developer tools -> YAML -> Template entities to reload.
+
+template:
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+      - trigger: state
+        entity_id:
+          - select.idaho_power_meter
+          - sensor.emporia_vue3_idaho_power_meter_summer_tier_1
+          - sensor.emporia_vue3_idaho_power_meter_summer_tier_2
+          - sensor.emporia_vue3_idaho_power_meter_summer_tier_3
+          - sensor.emporia_vue3_idaho_power_meter_winter_tier_1
+          - sensor.emporia_vue3_idaho_power_meter_winter_tier_2
+          - sensor.emporia_vue3_idaho_power_meter_winter_tier_3
+        not_to: ["unknown", "unavailable"]
+
+    # ---- Rates: the only section to edit each June ----------------------------
+    variables:
+      service_charge: 15.00
+      summer: [0.121195, 0.132995, 0.146185]   # USD/kWh, tiers 0-800 / 801-2000 / 2000+
+      winter: [0.099332, 0.104305, 0.110052]
+      pca: 0.005392            # Power Cost Adjustment, USD/kWh
+      fca: 0.000330            # Fixed Cost Adjustment, USD/kWh
+      franchise_pct: 0.01      # 1% of service + energy + PCA + FCA
+      efficiency_pct: 0.0235   # 2.35% of service + energy
+      kwh_tax: 0.000923        # Idaho kWh tax, USD/kWh (not included in the fee calculations)
+      bpa_credit: -0.000305    # BPA credit, USD/kWh (not included in the fee calculations)
+    # ---------------------------------------------------------------------------
+
+    sensor:
+      # All-in price of the next kWh, for the Energy dashboard.
+      - name: "Idaho Power Current Price"
+        unique_id: idaho_power_current_price
+        unit_of_measurement: "USD/kWh"
+        state_class: measurement
+        icon: mdi:cash-clock
+        state: >
+          {% set sel = states('select.idaho_power_meter') %}
+          {% if ' Tier ' not in sel %}
+            {{ none }}
+          {% else %}
+            {% set rate = (summer if sel.startswith('Summer') else winter)[(sel[-1] | int) - 1] %}
+            {{ (rate * (1 + franchise_pct + efficiency_pct)
+                + (pca + fca) * (1 + franchise_pct)
+                + kwh_tax + bpa_credit) | round(6) }}
+          {% endif %}
+        attributes:
+          tier: "{{ states('select.idaho_power_meter') }}"
+
+      # Running estimate of this billing cycle's bill (service charge included).
+      - name: "Idaho Power Estimated Bill"
+        unique_id: idaho_power_estimated_bill
+        unit_of_measurement: "USD"
+        device_class: monetary
+        state_class: total
+        icon: mdi:receipt-text
+        state: >
+          {% set p = 'sensor.emporia_vue3_idaho_power_meter_' %}
+          {% set ns = namespace(kwh=0, energy=0) %}
+          {% for n in [1, 2, 3] %}
+            {% set ks = states(p ~ 'summer_tier_' ~ n) | float(0) %}
+            {% set kw = states(p ~ 'winter_tier_' ~ n) | float(0) %}
+            {% set ns.kwh = ns.kwh + ks + kw %}
+            {% set ns.energy = ns.energy + ks * summer[n - 1] + kw * winter[n - 1] %}
+          {% endfor %}
+          {% set adj = ns.kwh * (pca + fca) %}
+          {{ (service_charge + ns.energy + adj
+              + (service_charge + ns.energy + adj) * franchise_pct
+              + (service_charge + ns.energy) * efficiency_pct
+              + ns.kwh * (kwh_tax + bpa_credit)) | round(2) }}
+        attributes:
+          cycle_kwh: >
+            {% set p = 'sensor.emporia_vue3_idaho_power_meter_' %}
+            {{ ['summer_tier_1','summer_tier_2','summer_tier_3','winter_tier_1','winter_tier_2','winter_tier_3']
+               | map('regex_replace', '^', p) | map('states') | map('float', 0) | sum | round(1) }}
