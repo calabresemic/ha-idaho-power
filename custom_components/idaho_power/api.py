@@ -98,21 +98,74 @@ def page_error(page: str) -> str | None:
     return None
 
 
+# Places a bill-viewer page can point at the PDF, with a base score for each kind.
 _HOP_RES = (
-    re.compile(r"""<(?:iframe|frame|embed)\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.I),
-    re.compile(r"""<object\b[^>]*\bdata\s*=\s*["']([^"']+)["']""", re.I),
-    re.compile(r"""<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"'>\s]+)""", re.I),
-    re.compile(r"""(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']""", re.I),
-    re.compile(r"""<a\b[^>]*\bhref\s*=\s*["']([^"']*(?:ViewBill|\.pdf)[^"']*)["']""", re.I),
+    ("frame", 5, re.compile(r"""<(?:iframe|frame|embed)\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.I)),
+    ("object", 5, re.compile(r"""<object\b[^>]*\bdata\s*=\s*["']([^"']+)["']""", re.I)),
+    ("refresh", 2, re.compile(r"""<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"'>\s]+)""", re.I)),
+    ("script-redirect", 2, re.compile(r"""(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']""", re.I)),
+    ("script-open", 2, re.compile(r"""window\.open\(\s*["']([^"']+)["']""", re.I)),
+    ("link", 1, re.compile(r"""<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']""", re.I)),
+    ("script-string", 0, re.compile(r"""["']([^"'\s<>]*\.(?:aspx|ashx|pdf)(?:\?[^"'\s<>]*)?)["']""", re.I)),
 )
+_BILLISH_RE = re.compile(r"pdf|viewbill|getbill|showbill|billimage|billpdf|document|print", re.I)
+_SKIP_RE = re.compile(
+    r"(?:^|/)(?:default|index|home)\.(?:htm|html|aspx)$|log(?:in|out|off)|sign(?:in|out)|error|help|faq"
+    r"|\.(?:css|js|png|gif|jpe?g|ico|svg|woff2?)$", re.I)
+_SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.I)
 
 
-def _next_hop(page: str) -> str | None:
-    """Where a bill-viewer page points next (frame, refresh, script redirect or PDF link)."""
-    for rx in _HOP_RES:
-        if m := rx.search(page):
-            return html.unescape(m.group(1))
-    return None
+def _path(url: str) -> str:
+    """Path only (no host, query or fragment): queries carry account tokens."""
+    return urlsplit(url).path or "/"
+
+
+def hop_candidates(page: str) -> list[tuple[int, str, str]]:
+    """Ranked (score, kind, url) places this page may lead to the PDF; best first."""
+    found: dict[str, tuple[int, str]] = {}
+    for kind, base, rx in _HOP_RES:
+        for m in rx.finditer(page):
+            url = html.unescape(m.group(1)).strip()
+            if not url or url.startswith(("#", "javascript:", "mailto:")):
+                continue
+            path = _path(url)
+            if _SKIP_RE.search(path) and not _BILLISH_RE.search(path):
+                continue
+            score = base + (10 if _BILLISH_RE.search(path) else 0)
+            if url not in found or found[url][0] < score:
+                found[url] = (score, kind)
+    ranked = sorted(((sc, kind, url) for url, (sc, kind) in found.items()), key=lambda c: -c[0])
+    return [c for c in ranked if c[0] >= 2]
+
+
+def autosubmit_forms(page: str) -> list[tuple[dict[str, str], dict[str, str]]]:
+    """Forms whose inputs are all hidden (the kind a page submits by itself)."""
+    result = []
+    for match in _FORM_RE.finditer(page):
+        tags = _INPUT_RE.findall(match.group(1))
+        named = [_attrs(t) for t in tags if "name" in _attrs(t)]
+        if named and all(a.get("type", "text").lower() == "hidden" for a in named):
+            open_tag = page[match.start(): page.index(">", match.start()) + 1]
+            result.append((_attrs(open_tag), {a["name"]: a.get("value", "") for a in named}))
+    return result
+
+
+def page_outline(page: str) -> str:
+    """Secret-free summary of a page for error messages: paths and field names only."""
+    def uniq(items, limit=12):
+        out = []
+        for i in items:
+            if i not in out:
+                out.append(i)
+        return out[:limit]
+    frames = uniq(_path(html.unescape(m.group(1))) for _, _, rx in _HOP_RES[:2] for m in rx.finditer(page))
+    scripts = uniq(_path(html.unescape(m.group(1))) for m in _SCRIPT_SRC_RE.finditer(page))
+    links = uniq(_path(html.unescape(m.group(1))) for m in _HOP_RES[5][2].finditer(page)
+                 if not m.group(1).startswith(("#", "javascript:", "mailto:")))
+    strings = uniq(_path(html.unescape(m.group(1))) for m in _HOP_RES[6][2].finditer(page))
+    forms = [(_path(a.get("action") or "") or "(self)", sorted(f)) for a, f in parse_forms(page)]
+    return (f"frames={frames} scripts={scripts} links={links} url-strings={strings} forms={forms}"
+            f" size={len(page)}")
 
 
 def _where(url: str) -> str:
@@ -397,8 +450,12 @@ class IdahoPowerClient:
     async def async_download_bill(self, url: str) -> bytes:
         """Fetch a bill PDF from the bill history's download link (follows viewer pages)."""
         steps: list[str] = []
+        visited: set[str] = set()
+        outlines: list[str] = []
         method, data = "GET", None
-        for _ in range(5):
+        page = ""
+        for _ in range(6):
+            visited.add(url)
             async with self._session.request(method, url, data=data, timeout=TIMEOUT,
                                              headers={"User-Agent": USER_AGENT}) as resp:
                 body = await resp.read()
@@ -409,18 +466,26 @@ class IdahoPowerClient:
                 return body
             page = body.decode("utf-8", errors="replace")
             steps.append(f"{method} {where}: HTTP {status} {ctype} title={page_title(page)!r}")
-            target = _next_hop(page)
-            if target:
-                method, data, url = "GET", None, urljoin(final, target)
+            visited.add(final)
+            nxt = next(((sc, kind, urljoin(final, u)) for sc, kind, u in hop_candidates(page)
+                        if urljoin(final, u) not in visited), None)
+            if nxt:
+                steps.append(f"-> {nxt[1]} {_where(nxt[2])}")
+                method, data, url = "GET", None, nxt[2]
                 continue
-            forms = parse_forms(page)
-            if len(forms) == 1 and forms[0][1]:  # e.g. an auto-submitting ASP.NET form
+            outlines.append(f"{where}: {page_outline(page)}")
+            forms = autosubmit_forms(page)
+            if len(forms) == 1:  # e.g. an auto-submitting ASP.NET form
                 attrs, fields = forms[0]
-                method = (attrs.get("method") or "post").upper()
-                url, data = urljoin(final, attrs.get("action") or final), fields
-                continue
+                target = urljoin(final, attrs.get("action") or final)
+                if target not in visited:
+                    steps.append(f"-> auto-form {_where(target)}")
+                    method = (attrs.get("method") or "post").upper()
+                    url, data = target, fields
+                    continue
             break
-        raise IdahoPowerError("Couldn't get the bill PDF. Steps: " + " | ".join(steps))
+        raise IdahoPowerError("Couldn't get the bill PDF. Steps: " + " | ".join(steps)
+                              + " | Pages: " + " || ".join(o[:500] for o in outlines))
 
     async def async_get_data(self) -> IdahoPowerData:
         accounts = await self._get("myaccount/api/Profile/Accounts/List")

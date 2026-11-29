@@ -1,0 +1,210 @@
+# Idaho Power: tier meters, tier switching, billing-cycle resets and Schedule 01 pricing
+# (one package; replaces the UI utility meter helper, the "Power Meter Handler" automation
+#  and packages/idaho_power_pricing.yaml)
+#
+# INSTALL: save as /config/packages/idaho_power.yaml (packages loaded via
+#   homeassistant: packages: !include_dir_named packages), check configuration, restart.
+#
+# Needs: sensor.emporia_vue3_total_daily_energy (Emporia, Wh, resets daily; converted to
+#   kWh as sensor.emporia_total_daily_energy_kwh for the meter) and the
+#   Idaho Power integration's sensor.idaho_power_next_meter_read.
+#
+# Creates:
+#   select.idaho_power_meter                         current tariff (tier)
+#   sensor.idaho_power_meter_<summer|winter>_tier_<1-3>   kWh per tier this billing cycle
+#   sensor.idaho_power_current_price                 all-in USD/kWh -> Energy dashboard
+#   sensor.idaho_power_estimated_bill                running bill for this cycle
+#
+# YEARLY: Idaho Power changes rates on June 1. Edit only the `variables:` block under
+#   template, then Developer tools -> YAML -> Template entities.
+
+# ---------------------------------------------------------------------------------------
+# Tier meters. No `cycle:` on purpose: the automation below resets them the day after
+# Idaho Power reads the meter (Next Read Date has matched the real read on every bill).
+# ---------------------------------------------------------------------------------------
+utility_meter:
+  idaho_power_meter:
+    unique_id: idaho_power_meter
+    name: Idaho Power Meter
+    # utility_meter keeps the source's unit, and the Emporia reports Wh; every threshold
+    # and price here is per kWh, so it reads the kWh copy defined under template below.
+    source: sensor.emporia_total_daily_energy_kwh
+    periodically_resetting: true   # the Emporia daily-energy sensor goes back to 0 at midnight
+    tariffs:
+      - Summer Tier 1
+      - Summer Tier 2
+      - Summer Tier 3
+      - Winter Tier 1
+      - Winter Tier 2
+      - Winter Tier 3
+
+automation:
+  # -------------------------------------------------------------------------------------
+  # Pick the tariff: season by calendar month, tier by kWh used so far this cycle
+  # (Tier 1: 0-800, Tier 2: 801-2,000, Tier 3: over 2,000).
+  # -------------------------------------------------------------------------------------
+  - id: idaho_power_tier_switch
+    alias: Idaho Power - switch tier
+    description: Moves select.idaho_power_meter to the right season and tier.
+    mode: queued
+    max: 3
+    triggers:
+      - trigger: state
+        entity_id:
+          - sensor.idaho_power_meter_summer_tier_1
+          - sensor.idaho_power_meter_summer_tier_2
+          - sensor.idaho_power_meter_summer_tier_3
+          - sensor.idaho_power_meter_winter_tier_1
+          - sensor.idaho_power_meter_winter_tier_2
+          - sensor.idaho_power_meter_winter_tier_3
+        not_to: ["unknown", "unavailable"]
+      - trigger: time
+        at: "00:00:05"
+      - trigger: homeassistant
+        event: start
+    variables:
+      total: >-
+        {{ ['summer_tier_1','summer_tier_2','summer_tier_3','winter_tier_1','winter_tier_2','winter_tier_3']
+           | map('regex_replace', '^', 'sensor.idaho_power_meter_') | map('states') | map('float', 0) | sum }}
+      wanted: >-
+        {% set season = 'Summer' if now().month in [6, 7, 8, 9] else 'Winter' %}
+        {% set tier = 3 if total > 2000 else 2 if total > 800 else 1 %}
+        {{ season }} Tier {{ tier }}
+    conditions:
+      - condition: template
+        value_template: "{{ states('select.idaho_power_meter') not in [wanted, 'unknown', 'unavailable'] }}"
+    actions:
+      - action: select.select_option
+        target:
+          entity_id: select.idaho_power_meter
+        data:
+          option: "{{ wanted }}"
+
+  # -------------------------------------------------------------------------------------
+  # Reset all tier meters at 00:00 the day after Idaho Power's Next Read Date.
+  # Also checks hourly and at startup, so a restart over midnight can't skip it; it runs
+  # once per cycle because it compares against its own last run.
+  # -------------------------------------------------------------------------------------
+  - id: idaho_power_cycle_reset
+    alias: Idaho Power - reset tier meters on meter-read day
+    description: Starts a new billing cycle on the tier meters the day after the meter read.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "00:00:10"
+      - trigger: time_pattern
+        minutes: 5
+      - trigger: homeassistant
+        event: start
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set nr = states('sensor.idaho_power_next_meter_read') %}
+          {% if nr in ['unknown', 'unavailable', 'none', ''] %}
+            false
+          {% else %}
+            {% set start = strptime(nr, '%Y-%m-%d').date() + timedelta(days=1) %}
+            {% set last = this.attributes.last_triggered %}
+            {{ now().date() >= start and (last is none or as_local(last).date() < start) }}
+          {% endif %}
+    actions:
+      - action: utility_meter.reset
+        target:
+          entity_id: select.idaho_power_meter
+      - action: logbook.log
+        data:
+          name: Idaho Power
+          message: >-
+            Tier meters reset for the billing cycle starting {{ now().date() }}
+            (meter read {{ states('sensor.idaho_power_next_meter_read') }}).
+          entity_id: select.idaho_power_meter
+
+# ---------------------------------------------------------------------------------------
+# Schedule 01 pricing. Checked against 17 bills (06/2025 - 11/2026); all five bills on the
+# current rates match to the penny.
+# ---------------------------------------------------------------------------------------
+template:
+  # The Emporia's daily energy in kWh: the source for the tier meters above.
+  - sensor:
+      - name: "Emporia Total Daily Energy kWh"
+        unique_id: emporia_total_daily_energy_kwh
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ (states('sensor.emporia_vue3_total_daily_energy') | float / 1000) | round(5) }}"
+        availability: "{{ has_value('sensor.emporia_vue3_total_daily_energy') }}"
+
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+      - trigger: state
+        entity_id:
+          - select.idaho_power_meter
+          - sensor.idaho_power_meter_summer_tier_1
+          - sensor.idaho_power_meter_summer_tier_2
+          - sensor.idaho_power_meter_summer_tier_3
+          - sensor.idaho_power_meter_winter_tier_1
+          - sensor.idaho_power_meter_winter_tier_2
+          - sensor.idaho_power_meter_winter_tier_3
+        not_to: ["unknown", "unavailable"]
+
+    # ---- Rates: the only section to edit each June ----------------------------------
+    variables:
+      service_charge: 15.00
+      summer: [0.121195, 0.132995, 0.146185]   # USD/kWh, tiers 0-800 / 801-2000 / 2000+
+      winter: [0.099332, 0.104305, 0.110052]
+      pca: 0.005392            # Power Cost Adjustment, USD/kWh
+      fca: 0.000330            # Fixed Cost Adjustment, USD/kWh
+      franchise_pct: 0.01      # 1% of service + energy + PCA + FCA
+      efficiency_pct: 0.0235   # 2.35% of service + energy
+      kwh_tax: 0.000923        # Idaho kWh tax, USD/kWh (not included in the fee calculations)
+      bpa_credit: -0.000305    # BPA credit, USD/kWh (not included in the fee calculations)
+      meter: sensor.idaho_power_meter_
+    # ---------------------------------------------------------------------------------
+
+    sensor:
+      # All-in price of the next kWh, for the Energy dashboard.
+      - name: "Idaho Power Current Price"
+        unique_id: idaho_power_current_price
+        unit_of_measurement: "USD/kWh"
+        state_class: measurement
+        icon: mdi:cash-clock
+        state: >
+          {% set sel = states('select.idaho_power_meter') %}
+          {% if ' Tier ' not in sel %}
+            {{ none }}
+          {% else %}
+            {% set rate = (summer if sel.startswith('Summer') else winter)[(sel[-1] | int) - 1] %}
+            {{ (rate * (1 + franchise_pct + efficiency_pct)
+                + (pca + fca) * (1 + franchise_pct)
+                + kwh_tax + bpa_credit) | round(6) }}
+          {% endif %}
+        attributes:
+          tier: "{{ states('select.idaho_power_meter') }}"
+
+      # Running estimate of this billing cycle's bill (service charge included).
+      - name: "Idaho Power Estimated Bill"
+        unique_id: idaho_power_estimated_bill
+        unit_of_measurement: "USD"
+        device_class: monetary
+        state_class: total
+        icon: mdi:receipt-text
+        state: >
+          {% set ns = namespace(kwh=0, energy=0) %}
+          {% for n in [1, 2, 3] %}
+            {% set ks = states(meter ~ 'summer_tier_' ~ n) | float(0) %}
+            {% set kw = states(meter ~ 'winter_tier_' ~ n) | float(0) %}
+            {% set ns.kwh = ns.kwh + ks + kw %}
+            {% set ns.energy = ns.energy + ks * summer[n - 1] + kw * winter[n - 1] %}
+          {% endfor %}
+          {% set adj = ns.kwh * (pca + fca) %}
+          {{ (service_charge + ns.energy + adj
+              + (service_charge + ns.energy + adj) * franchise_pct
+              + (service_charge + ns.energy) * efficiency_pct
+              + ns.kwh * (kwh_tax + bpa_credit)) | round(2) }}
+        attributes:
+          cycle_kwh: >
+            {{ ['summer_tier_1','summer_tier_2','summer_tier_3','winter_tier_1','winter_tier_2','winter_tier_3']
+               | map('regex_replace', '^', meter) | map('states') | map('float', 0) | sum | round(1) }}

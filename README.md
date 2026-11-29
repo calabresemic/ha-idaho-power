@@ -47,13 +47,17 @@ One **Idaho Power** device per account:
 | Billing period start · Last meter read · Next meter read | Read from the latest bill PDF |
 | Past due (problem) · AutoPay | Account status |
 
-## Resetting tier meters on the real billing cycle
+## Tier meters on the real billing cycle, with Schedule 01 pricing
 Idaho Power prints a *Next Read Date* on every bill, and a new cycle starts the day after it.
-[`examples/meter_reset_automation.yaml`](examples/meter_reset_automation.yaml) resets a tariff
-`utility_meter` at that moment. Create the utility meter with **Meter reset cycle: No cycle**, so its own
-monthly reset doesn't fight the automation. [`examples/tiered_pricing_package.yaml`](examples/tiered_pricing_package.yaml)
-is a matching package that prices each kWh on Residential Schedule 01 (tiers, PCA/FCA, franchise fee,
-Energy Efficiency rider, kWh tax, BPA credit) for the Energy dashboard. Edit its rates every June.
+[`examples/idaho_power_package.yaml`](examples/idaho_power_package.yaml) is one package with:
+
+- a YAML tariff `utility_meter` (six season/tier tariffs, **no `cycle`**), fed in kWh;
+- an automation that switches season and tier (0–800 / 801–2,000 / 2,000+ kWh);
+- an automation that resets the meters at 00:00 the day after *Next meter read*;
+- template sensors pricing each kWh on Residential Schedule 01 (tiers, PCA/FCA, franchise fee,
+  Energy Efficiency rider, kWh tax, BPA credit) for the Energy dashboard, plus a running bill estimate.
+
+Point its `source` at your own whole-home energy sensor; edit the rates every June.
 
 ## Troubleshooting
 Sign-in failures log a step-by-step trace at WARNING level: pages, redirects, form-field and cookie
